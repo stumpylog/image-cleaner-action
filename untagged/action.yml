@@ -18,6 +18,9 @@ inputs:
     description: 'If true, actually delete packages'
     required: true
     default: "false"
+  clean_signatures:
+    description: 'If true, also delete cosign signatures of images which no longer exist'
+    default: "false"
   log_level:
     description: 'Control the log level'
     default: "info"
@@ -56,4 +59,5 @@ runs:
           --is-org "${{ inputs.is_org }}" \
           --name "${{ inputs.package_name }}" \
           --delete "${{ inputs.do_delete }}" \
+          --clean-signatures "${{ inputs.clean_signatures }}" \
           --loglevel "${{ inputs.log_level }}"

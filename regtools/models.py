@@ -83,6 +83,8 @@ class OCIManifest(TypedDict):
     config: Descriptor
     layers: Sequence[Descriptor]
     annotations: NotRequired[Annotations]
+    # Set when the manifest is attached to another, such as a signature
+    subject: NotRequired[Descriptor]
 
 
 class DockerManifestV2(TypedDict):

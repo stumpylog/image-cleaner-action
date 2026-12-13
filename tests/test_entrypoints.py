@@ -43,9 +43,11 @@ def test_untagged_config_from_args():
         delete="false",
         is_org="false",
         loglevel="warning",
+        clean_signatures="true",
     )
     config = main_untagged.UntaggedConfig.from_args(args)
     assert config.log_level == logging.WARNING
+    assert config.clean_signatures is True
 
 
 @pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
