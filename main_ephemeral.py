@@ -237,7 +237,12 @@ async def _main() -> None:
     #
     if config.delete:
         logger.info("Beginning confirmation step")
-        await check_tags_still_valid(config.owner_or_org, config.package_name, tags_to_keep)
+        await check_tags_still_valid(
+            config.owner_or_org,
+            config.package_name,
+            tags_to_keep,
+            token=config.token,
+        )
     else:
         logger.info("Dry run, not checking image manifests")
 

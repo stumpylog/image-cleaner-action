@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Registry requests now authenticate with the `token` input, so private packages can be inspected
+- The untagged cleaner now deletes nothing if the manifest of a tagged image can't be fetched, instead of treating its platform images as unused
+
 ### Changed
 
 - The actions now install `uv` 0.13.x instead of 0.12.x
