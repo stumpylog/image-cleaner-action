@@ -7,6 +7,7 @@ from pytest_httpx import HTTPXMock
 
 import main_ephemeral
 import main_untagged
+from regtools.images import RegistryClient
 
 INDEX = "application/vnd.oci.image.index.v1+json"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -145,3 +146,27 @@ async def test_public_package_is_read_anonymously_if_the_registry_rejects_the_to
     await main_untagged._main()
 
     assert package.deleted == {ORPHAN}
+    # The token was tried and turned down first
+    assert package.denied
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("realm", ["https://elsewhere.example/token", "http://ghcr.io/token"])
+async def test_token_is_only_sent_to_the_registry_over_https(httpx_mock: HTTPXMock, realm: str) -> None:
+    token_requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            token_requests.append(request)
+            return httpx.Response(200, json={"token": "registry-token"})
+        if "Authorization" not in request.headers:
+            challenge = f'Bearer realm="{realm}",service="ghcr.io"'
+            return httpx.Response(401, headers={"Www-Authenticate": challenge})
+        return httpx.Response(200, json={"mediaType": MANIFEST}, headers={"Content-Type": MANIFEST})
+
+    httpx_mock.add_callback(respond, is_reusable=True)
+
+    async with RegistryClient(token="my-token") as client:
+        await client.get_manifest("owner/pkg", "latest")
+
+    assert [request.headers.get("Authorization") for request in token_requests] == [None]
