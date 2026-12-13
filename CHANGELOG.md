@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The untagged cleaner can delete orphaned cosign signatures (`sha256-<digest>` tags) with the new `clean_signatures` input, off by default
+- The untagged cleaner can delete orphaned `cosign` 3 signatures (`sha256-<digest>` tags) with the new `clean_signatures` input, off by default
 
 ### Fixed
 

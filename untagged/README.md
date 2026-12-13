@@ -9,3 +9,9 @@
 | do_delete        | boolean | If set True, the action will actually delete the package                                       |
 | log_level        | string  | The logging level, based on Python log levels (defaults to "info")                             |
 | clean_signatures | boolean | If set True, also delete cosign signatures of images which no longer exist (defaults to False) |
+
+## Signatures
+
+With `clean_signatures` set, signatures and attestations are deleted once the image they sign is gone. Only the layout `cosign` 3 uses on registries without the referrers API is handled: a `sha256-<signed digest>` tag on an index of manifests which name that digest as their subject. Anything else, including the older `.sig`, `.att` and `.sbom` tags, is left alone.
+
+If every tagged version in a package is a signature, such as a package used as `COSIGN_REPOSITORY`, nothing is treated as orphaned.

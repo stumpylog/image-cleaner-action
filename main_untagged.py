@@ -6,6 +6,7 @@ from argparse import Namespace
 from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
+from http import HTTPStatus
 
 import github_action_utils as gha_utils
 import httpx
@@ -13,6 +14,7 @@ import httpx
 from github import ContainerPackage
 from github import GithubRateLimitApi
 from github import create_registry_api
+from regtools.images import AnyManifest
 from regtools.images import RegistryClient
 from regtools.images import check_tags_still_valid
 from regtools.images import format_platform
@@ -25,8 +27,8 @@ from utils.log import setup_logging
 
 logger = logging.getLogger("image-cleaner")
 
-# Tags cosign stores signatures and attestations under, when the registry has no referrers API
-SIGNATURE_TAG = re.compile(r"sha256-([0-9a-f]{64})(\.sig|\.att|\.sbom)?")
+# The tag cosign 3 stores signatures and attestations under, when the registry has no referrers API
+SIGNATURE_TAG = re.compile(r"sha256-([0-9a-f]{64})")
 
 
 @dataclass(slots=True)
@@ -53,15 +55,39 @@ class UntaggedConfig(BaseConfig):
         )
 
 
-def _signed_digests(package: ContainerPackage) -> list[str]:
+@dataclass(frozen=True, slots=True)
+class Signature:
+    package: ContainerPackage
+    signed: set[str]
+
+
+def _signed_digests(package: ContainerPackage) -> set[str]:
     """
-    Returns the digests a version holds signatures for, or nothing if any of its
-    tags is something other than a signature tag
+    Returns the digests a version's tags say it holds signatures for, or nothing
+    if any of its tags is something other than a signature tag
     """
     matches = [SIGNATURE_TAG.fullmatch(tag) for tag in package.tags]
     if not all(matches):
-        return []
-    return [f"sha256:{match[1]}" for match in matches if match]
+        return set()
+    return {f"sha256:{match[1]}" for match in matches if match}
+
+
+def _report_fetch_failure(reference: str, error: httpx.HTTPError) -> None:
+    # Without the manifest, things look unused which may not be, so nothing is safe to delete
+    msg = f"Could not fetch the manifest for '{reference}', nothing will be deleted. Reason: {error}"
+    logger.error(msg)
+    gha_utils.error(message=msg, title="Manifest fetch failed")
+
+
+async def _fetch_manifest(client: RegistryClient, repository: str, reference: str) -> AnyManifest:
+    """
+    Fetches a manifest which the decision of what to delete depends on
+    """
+    try:
+        return await client.get_manifest(repository, reference)
+    except httpx.HTTPError as e:
+        _report_fetch_failure(reference, e)
+        raise
 
 
 async def _protect_referenced(
@@ -78,14 +104,7 @@ async def _protect_referenced(
         qualified_name = f"ghcr.io/{repository}:{tag}"
         logger.debug(f"Checking tag for referenced digests: {qualified_name}")
 
-        try:
-            manifest = await client.get_manifest(repository, tag)
-        except httpx.HTTPError as e:
-            # Without the manifest, the images it references look unused, so nothing is safe to delete
-            msg = f"Could not fetch the manifest for tag '{tag}', nothing will be deleted. Reason: {e}"
-            logger.error(msg)
-            gha_utils.error(message=msg, title="Manifest fetch failed")
-            raise
+        manifest = await _fetch_manifest(client, repository, tag)
 
         # If it's a multi-arch index, check its digests
         if is_multi_arch_media_type(manifest):
@@ -101,6 +120,93 @@ async def _protect_referenced(
                     del untagged_versions[digest]
         else:
             logger.debug(f"{qualified_name} is not multi-arch, nothing to do.")
+
+
+async def _is_signature(
+    client: RegistryClient,
+    repository: str,
+    package: ContainerPackage,
+    signed: set[str],
+) -> bool:
+    """
+    A tag alone doesn't make a signature. It has to be an index in which every
+    manifest names one of the tagged digests as its subject
+    """
+    if not signed:
+        return False
+    index = await _fetch_manifest(client, repository, package.tags[0])
+    if not is_multi_arch_media_type(index) or not index.get("manifests"):
+        return False
+    for descriptor in index["manifests"]:
+        manifest = await _fetch_manifest(client, repository, descriptor["digest"])
+        if manifest.get("subject", {}).get("digest") not in signed:
+            return False
+    return True
+
+
+async def _exists(client: RegistryClient, repository: str, digest: str) -> bool:
+    """
+    True unless the registry definitely doesn't have the digest
+    """
+    try:
+        await client.get_manifest(repository, digest)
+    except httpx.HTTPError as e:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == HTTPStatus.NOT_FOUND:
+            return False
+        _report_fetch_failure(digest, e)
+        raise
+    return True
+
+
+async def _find_signatures(
+    client: RegistryClient,
+    repository: str,
+    packages: Iterable[ContainerPackage],
+) -> dict[str, Signature]:
+    """
+    Returns the versions which are signatures, along with what they sign
+    """
+    signatures: dict[str, Signature] = {}
+    for package in packages:
+        signed = _signed_digests(package)
+        if await _is_signature(client, repository, package, signed):
+            signatures[package.name] = Signature(package, signed)
+    return signatures
+
+
+async def _keep_needed_signatures(
+    client: RegistryClient,
+    repository: str,
+    signatures: dict[str, Signature],
+    listed: set[str],
+    untagged_versions: dict[str, ContainerPackage],
+) -> list[str]:
+    """
+    Removes the signatures which are still needed, and what they reference, from
+    the deletion candidates.  Returns their tags
+    """
+    # The listing may have missed something, so ask the registry before treating it as gone
+    unlisted = set().union(*(signature.signed for signature in signatures.values())) - listed
+    still_exist = {digest for digest in sorted(unlisted) if await _exists(client, repository, digest)}
+
+    kept_tags: list[str] = []
+    unprotected = dict(signatures)
+    # A kept signature can itself be signed, so repeat until nothing more is needed
+    while True:
+        surviving = (listed - untagged_versions.keys()) | still_exist
+        needed = [
+            name
+            for name, signature in unprotected.items()
+            # Either a kept index already references it, or what it signs will exist
+            if name not in untagged_versions or surviving & signature.signed
+        ]
+        if not needed:
+            return kept_tags
+        for name in needed:
+            tags = unprotected.pop(name).package.tags
+            untagged_versions.pop(name, None)
+            kept_tags.extend(tags)
+            await _protect_referenced(client, repository, tags, untagged_versions)
 
 
 async def _main() -> None:
@@ -159,30 +265,34 @@ async def _main() -> None:
     # Step 2 - Find actually untagged packages
     #
     # We're keeping every tag, apart from signatures of images which are going away
-    tags_to_keep = list(set(tag_to_pkgs.keys()))
-    signatures: dict[str, ContainerPackage] = {}
-    if config.clean_signatures:
-        signatures = {pkg.name: pkg for pkg in tag_to_pkgs.values() if _signed_digests(pkg)}
-        tags_to_keep = [tag for tag in tags_to_keep if tag_to_pkgs[tag].name not in signatures]
-
-    logger.info(f"Found {len(tags_to_keep)} tagged images for {config.package_name} which will be kept")
-    logger.info("Checking tagged multi-arch images to prevent digest deletion...")
+    tags_to_keep = list(tag_to_pkgs.keys())
+    signatures: dict[str, Signature] = {}
     repository = f"{config.owner_or_org}/{config.package_name}"
     async with RegistryClient(host="ghcr.io", token=config.token) as client:
+        if config.clean_signatures:
+            tagged = {pkg.name: pkg for pkg in tag_to_pkgs.values()}
+            signatures = await _find_signatures(client, repository, tagged.values())
+            if signatures and len(signatures) == len(tagged):
+                # The signed images are somewhere else, such as with cosign's COSIGN_REPOSITORY
+                logger.warning("Every tagged version is a signature, so no signatures will be cleaned")
+                signatures = {}
+            tags_to_keep = [tag for tag, pkg in tag_to_pkgs.items() if pkg.name not in signatures]
+            # Candidates for deletion until shown to be needed
+            untagged_versions.update({name: signature.package for name, signature in signatures.items()})
+
+        logger.info(f"Found {len(tags_to_keep)} tagged images for {config.package_name} which will be kept")
+        logger.info("Checking tagged multi-arch images to prevent digest deletion...")
         await _protect_referenced(client, repository, tags_to_keep, untagged_versions)
 
-        # Only now is it known which images survive, and so which signatures are still needed
-        surviving = {pkg.name for pkg in active_versions} - untagged_versions.keys() - signatures.keys()
-        kept_signature_tags: list[str] = []
-        for name, pkg in signatures.items():
-            if surviving.intersection(_signed_digests(pkg)):
-                kept_signature_tags.extend(pkg.tags)
-            else:
-                logger.info(f"Signature {name} ({', '.join(pkg.tags)}) is for an image which won't exist")
-                untagged_versions[name] = pkg
-
-        await _protect_referenced(client, repository, kept_signature_tags, untagged_versions)
-        tags_to_keep.extend(kept_signature_tags)
+        if signatures:
+            listed = {pkg.name for pkg in active_versions}
+            tags_to_keep += await _keep_needed_signatures(
+                client,
+                repository,
+                signatures,
+                listed,
+                untagged_versions,
+            )
 
     if not untagged_versions:
         logger.info("Nothing to do")
@@ -198,7 +308,9 @@ async def _main() -> None:
     # Delete the untagged and not pointed at packages
     logger.info(f"Deleting unused packages of {config.package_name}")
     async with create_registry_api(config.token, config.owner_or_org, is_org=config.is_org) as api:
-        for to_delete_name, to_delete_version in untagged_versions.items():
+        # Signatures go first, so an interrupted run can't leave one pointing at deleted manifests
+        ordered = sorted(untagged_versions.items(), key=lambda item: item[0] not in signatures)
+        for to_delete_name, to_delete_version in ordered:
             if config.delete:
                 logger.info(
                     f"Deleting id {to_delete_version.id} named {to_delete_version.name}",
