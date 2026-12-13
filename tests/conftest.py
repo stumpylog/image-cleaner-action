@@ -7,6 +7,9 @@ from github.packages import GithubContainerRegistryUserApi
 from github.pullrequest import GithubPullRequestApi
 from github.ratelimit import GithubRateLimitApi
 
+# The real registry tests' fixtures
+pytest_plugins = ["tests.real_registry"]
+
 # --- Constants for Mock Fixtures ---
 MOCK_TOKEN = "test_conftest_token"
 MOCK_OWNER = "test-conftest-owner"

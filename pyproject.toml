@@ -75,13 +75,14 @@ lint.isort.force-single-line = true
 python_version = "3.13"
 
 [tool.pytest]
-addopts = [ "--import-mode=importlib", "--cov" ]
+addopts = [ "--import-mode=importlib", "--cov", "-m", "not registry" ]
+markers = [ "registry: runs against a real registry, needs Docker" ]
 minversion = "9.0"
 pythonpath = [ "." ]
 testpaths = [ "tests" ]
 
 [tool.coverage]
-run.source_pkgs = [ "github", "regtools", "tests", "utils" ]
+run.source_pkgs = [ "github", "main_ephemeral", "main_untagged", "regtools", "tests", "utils" ]
 run.omit = [
   "src/version/__init__.py",
   "tests/conftest.py",
