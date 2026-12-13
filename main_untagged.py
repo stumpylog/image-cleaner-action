@@ -29,6 +29,8 @@ logger = logging.getLogger("image-cleaner")
 
 # The tag cosign 3 stores signatures and attestations under, when the registry has no referrers API
 SIGNATURE_TAG = re.compile(r"sha256-([0-9a-f]{64})")
+# Where cosign 2 kept them, which is never cleaned up
+OLD_SIGNATURE_TAG = re.compile(r"sha256-[0-9a-f]{64}\.(sig|att|sbom)")
 
 
 @dataclass(slots=True)
@@ -127,21 +129,29 @@ async def _is_signature(
     repository: str,
     package: ContainerPackage,
     signed: set[str],
+    broken: set[str],
 ) -> bool:
     """
     A tag alone doesn't make a signature. It has to be an index in which every
-    manifest names one of the tagged digests as its subject
+    manifest names one of the tagged digests as its subject.
+
+    An index listing manifests which are gone is added to broken, and judged on the rest
     """
     if not signed:
         return False
     index = await _fetch_manifest(client, repository, package.tags[0])
-    if not is_multi_arch_media_type(index) or not index.get("manifests"):
+    if not is_multi_arch_media_type(index):
         return False
-    for descriptor in index["manifests"]:
-        manifest = await _fetch_manifest(client, repository, descriptor["digest"])
-        if manifest.get("subject", {}).get("digest") not in signed:
-            return False
-    return True
+    subjects: list[str | None] = []
+    for descriptor in index.get("manifests", []):
+        digest = descriptor["digest"]
+        if not await _exists(client, repository, digest):
+            logger.warning(f"Signature tag {package.tags[0]} lists {digest}, which doesn't exist")
+            broken.add(package.name)
+            continue
+        manifest = await _fetch_manifest(client, repository, digest)
+        subjects.append(manifest.get("subject", {}).get("digest"))
+    return bool(subjects) and all(subject in signed for subject in subjects)
 
 
 async def _exists(client: RegistryClient, repository: str, digest: str) -> bool:
@@ -162,6 +172,7 @@ async def _find_signatures(
     client: RegistryClient,
     repository: str,
     packages: Iterable[ContainerPackage],
+    broken: set[str],
 ) -> dict[str, Signature]:
     """
     Returns the versions which are signatures, along with what they sign
@@ -169,7 +180,7 @@ async def _find_signatures(
     signatures: dict[str, Signature] = {}
     for package in packages:
         signed = _signed_digests(package)
-        if await _is_signature(client, repository, package, signed):
+        if await _is_signature(client, repository, package, signed, broken):
             signatures[package.name] = Signature(package, signed)
     return signatures
 
@@ -267,12 +278,21 @@ async def _main() -> None:
     # We're keeping every tag, apart from signatures of images which are going away
     tags_to_keep = list(tag_to_pkgs.keys())
     signatures: dict[str, Signature] = {}
+    # Signature tags which were already incomplete before this run
+    broken: set[str] = set()
     repository = f"{config.owner_or_org}/{config.package_name}"
     async with RegistryClient(host="ghcr.io", token=config.token) as client:
         if config.clean_signatures:
             tagged = {pkg.name: pkg for pkg in tag_to_pkgs.values()}
-            signatures = await _find_signatures(client, repository, tagged.values())
-            if signatures and len(signatures) == len(tagged):
+            signatures = await _find_signatures(client, repository, tagged.values(), broken)
+            others = [
+                pkg
+                for name, pkg in tagged.items()
+                if name not in signatures
+                and name not in broken
+                and not all(OLD_SIGNATURE_TAG.fullmatch(tag) for tag in pkg.tags)
+            ]
+            if signatures and not others:
                 # The signed images are somewhere else, such as with cosign's COSIGN_REPOSITORY
                 logger.warning("Every tagged version is a signature, so no signatures will be cleaned")
                 signatures = {}
@@ -328,6 +348,8 @@ async def _main() -> None:
     #
     if config.delete:
         logger.info("Beginning confirmation step")
+        # Checking what was already broken would fail every run
+        tags_to_keep = [tag for tag in tags_to_keep if tag_to_pkgs[tag].name not in broken]
         await check_tags_still_valid(
             config.owner_or_org,
             config.package_name,

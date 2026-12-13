@@ -14,4 +14,4 @@
 
 With `clean_signatures` set, signatures and attestations are deleted once the image they sign is gone. Only the layout `cosign` 3 uses on registries without the referrers API is handled: a `sha256-<signed digest>` tag on an index of manifests which name that digest as their subject. Anything else, including the older `.sig`, `.att` and `.sbom` tags, is left alone.
 
-If every tagged version in a package is a signature, such as a package used as `COSIGN_REPOSITORY`, nothing is treated as orphaned.
+Don't enable this for a package which holds signatures for images stored elsewhere, such as one used as `COSIGN_REPOSITORY`. If every tagged version in a package is a signature, nothing is treated as orphaned, but that can't catch a package which also holds other tagged images.

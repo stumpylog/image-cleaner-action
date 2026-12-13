@@ -275,3 +275,64 @@ async def test_orphaned_signature_is_kept_by_default(
     await run_cleaner(monkeypatch, clean_signatures=False)
 
     assert registry.deleted == [digest("a")]
+
+
+@pytest.mark.asyncio
+async def test_orphaned_signature_missing_a_bundle_is_still_deleted(
+    registry: FakeRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry.add(digest("a"))
+    registry.sign(digest("f"), digest("1"), digest("2"), digest("3"))
+    del registry.versions[digest("3")]  # Removed by hand, the index still lists it
+
+    await run_cleaner(monkeypatch)
+
+    assert set(registry.deleted) == {digest(c) for c in "a12"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bundles", [["2", "3"], ["3"]])
+async def test_broken_signature_of_a_kept_image_does_not_fail_the_run(
+    registry: FakeRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+    bundles: list[str],
+) -> None:
+    registry.add(digest("a"), ["2.0.0"])
+    registry.add(digest("b"))
+    registry.sign(digest("a"), digest("1"), *(digest(c) for c in bundles))
+    del registry.versions[digest("3")]
+
+    await run_cleaner(monkeypatch)
+
+    assert registry.deleted == [digest("b")]
+
+
+@pytest.mark.asyncio
+async def test_old_format_tags_do_not_hide_a_signature_only_package(
+    registry: FakeRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del registry.versions[digest("0")]
+    registry.sign(digest("e"), digest("1"), digest("2"))
+    registry.add(digest("3"), [f"{signature_tag(digest('f'))}.sig"])
+
+    await run_cleaner(monkeypatch)
+
+    assert registry.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_index_is_not_a_signature_unless_every_manifest_names_its_tag(
+    registry: FakeRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry.sign(digest("f"), digest("1"), digest("2"))
+    registry.children[digest("1")].append(digest("3"))
+    registry.add(digest("3"))  # No subject
+    registry.add(digest("4"), [signature_tag(digest("e"))])
+    registry.children[digest("4")] = []
+
+    await run_cleaner(monkeypatch)
+
+    assert registry.deleted == []
