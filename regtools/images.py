@@ -136,7 +136,10 @@ class BearerAuth(httpx.Auth):
         # Request a new token. Registry logins take the token as a basic auth password
         params = {"service": service, "scope": scope}
         token_resp = None
-        if self._token:
+        # The challenge names where to get a token, so don't send ours anywhere but the registry itself
+        realm = httpx.URL(token_url)
+        trusted = realm.scheme == "https" and realm.host == self._client.base_url.host
+        if self._token and trusted:
             token_resp = await self._client.get(
                 token_url,
                 params=params,
