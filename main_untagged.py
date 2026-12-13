@@ -80,7 +80,7 @@ async def _main() -> None:
     logger.info(f"Found {len(tags_to_keep)} tagged images for {config.package_name} which will be kept")
     logger.info("Checking tagged multi-arch images to prevent digest deletion...")
     # TODO: This is a candidate for concurrency using async and probably gather
-    async with RegistryClient(host="ghcr.io") as client:
+    async with RegistryClient(host="ghcr.io", token=config.token) as client:
         for tag in tags_to_keep:
             repository = f"{config.owner_or_org}/{config.package_name}"
             qualified_name = f"ghcr.io/{repository}:{tag}"
@@ -88,10 +88,12 @@ async def _main() -> None:
 
             try:
                 manifest = await client.get_manifest(repository, tag)
-            except httpx.HTTPStatusError as e:
-                # It's possible a tag in the keep list doesn't exist; log and skip.
-                logger.warning(f"Could not fetch manifest for tag '{tag}', skipping. Reason: {e}")
-                continue
+            except httpx.HTTPError as e:
+                # Without the manifest, the images it references look unused, so nothing is safe to delete
+                msg = f"Could not fetch the manifest for tag '{tag}', nothing will be deleted. Reason: {e}"
+                logger.error(msg)
+                gha_utils.error(message=msg, title="Manifest fetch failed")
+                raise
 
             # If it's a multi-arch index, check its digests
             if is_multi_arch_media_type(manifest):
@@ -140,7 +142,12 @@ async def _main() -> None:
     #
     if config.delete:
         logger.info("Beginning confirmation step")
-        await check_tags_still_valid(config.owner_or_org, config.package_name, tags_to_keep)
+        await check_tags_still_valid(
+            config.owner_or_org,
+            config.package_name,
+            tags_to_keep,
+            token=config.token,
+        )
     else:
         logger.info("Dry run, not checking images")
 

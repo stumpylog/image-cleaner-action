@@ -133,17 +133,18 @@ class BearerAuth(httpx.Auth):
         token_url = realm_match.group(1)
         service = service_match.group(1)
 
-        # Request a new token - use PAT as Bearer if available
-        headers = {}
+        # Request a new token. Registry logins take the token as a basic auth password
+        params = {"service": service, "scope": scope}
+        token_resp = None
         if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
-
-        token_resp = await self._client.get(
-            token_url,
-            params={"service": service, "scope": scope},
-            headers=headers,
-            auth=None,
-        )
+            token_resp = await self._client.get(
+                token_url,
+                params=params,
+                auth=httpx.BasicAuth("x-access-token", self._token),
+            )
+        # Public packages can still be read if there is no token, or it isn't accepted
+        if token_resp is None or token_resp.status_code in (httpx.codes.UNAUTHORIZED, httpx.codes.FORBIDDEN):
+            token_resp = await self._client.get(token_url, params=params, auth=None)
         token_resp.raise_for_status()
 
         token_data = token_resp.json()
@@ -165,7 +166,7 @@ class BearerAuth(httpx.Auth):
 class RegistryClient:
     """A client for interacting with an OCI container registry via HTTP."""
 
-    def __init__(self, host: str = "ghcr.io") -> None:
+    def __init__(self, host: str = "ghcr.io", token: str | None = None) -> None:
         self.host = host
         self.base_url = f"https://{self.host}"
         # Use a transport with retries for network resilience
@@ -181,7 +182,7 @@ class RegistryClient:
             timeout=httpx.Timeout(timeout=15.0, pool=20.0),
             follow_redirects=True,
         )
-        self._client.auth = BearerAuth(self._client)
+        self._client.auth = BearerAuth(self._client, token)
 
     async def __aenter__(self) -> Self:
         return self
@@ -328,12 +329,13 @@ async def check_tags_still_valid(
     name: str,
     tags: list[str],
     *,
+    token: str | None = None,
     tag_concurrency: int = 10,
     digest_concurrency: int = 5,
 ) -> None:
     repository = f"{owner}/{name}"
 
-    async with RegistryClient(host="ghcr.io") as client:
+    async with RegistryClient(host="ghcr.io", token=token) as client:
         tag_semaphore = asyncio.BoundedSemaphore(tag_concurrency)
         digest_semaphore = asyncio.BoundedSemaphore(digest_concurrency)
 
