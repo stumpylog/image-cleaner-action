@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The untagged cleaner can delete orphaned cosign signatures (`sha256-<digest>` tags) with the new `clean_signatures` input, off by default
+
 ### Fixed
 
 - Registry requests now authenticate with the `token` input, so private packages can be inspected
