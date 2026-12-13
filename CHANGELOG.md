@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The actions now install `uv` 0.13.x instead of 0.12.x
+- Bump the pinned GitHub Actions (`setup-uv`, `prek-action`, `keep-a-changelog-action`, `codeql-action`), pre-commit hooks (`ruff`, `pyproject-fmt`), and locked Python dependencies
+
 ## [0.14.0] - 2026-10-28
 
 ### Added
