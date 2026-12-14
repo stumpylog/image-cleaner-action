@@ -11,30 +11,48 @@ import main_ephemeral
 import main_untagged
 from tests.real_registry import OWNER
 from tests.real_registry import LocalPackage
+from utils.errors import ImageVerificationError
 
 pytestmark = [
     pytest.mark.registry,
     pytest.mark.asyncio,
-    # Only GitHub is faked, registry requests go through to the real one
-    pytest.mark.httpx_mock(should_mock=lambda request: request.url.host == "api.github.com"),
+    # Only the local registry is real, anything else must not leave the machine
+    pytest.mark.httpx_mock(should_mock=lambda request: request.url.host != "127.0.0.1"),
 ]
 
 
-def common_argv(script: str, package: LocalPackage, delete: bool) -> list[str]:
-    argv = [script, "--token", "t", "--owner", OWNER, "--name", package.name]
-    return [*argv, "--is-org", "true", "--delete", str(delete)]
+def common_argv(script: str, package: LocalPackage, delete: bool | None) -> list[str]:
+    """A delete of None leaves the flag off, to get the default"""
+    argv = [script, "--token", "t", "--owner", OWNER, "--name", package.name, "--is-org", "true"]
+    return argv if delete is None else [*argv, "--delete", str(delete)]
 
 
 async def clean_untagged(
     monkeypatch: pytest.MonkeyPatch,
     package: LocalPackage,
     *,
-    delete: bool = True,
-    clean_signatures: bool = False,
+    delete: bool | None = True,
+    clean_signatures: bool | None = None,
 ) -> None:
     argv = common_argv("main_untagged.py", package, delete)
-    monkeypatch.setattr(sys, "argv", [*argv, "--clean-signatures", str(clean_signatures)])
+    if clean_signatures is not None:
+        argv += ["--clean-signatures", str(clean_signatures)]
+    monkeypatch.setattr(sys, "argv", argv)
     await main_untagged._main()
+
+
+async def clean_ephemeral(
+    monkeypatch: pytest.MonkeyPatch,
+    package: LocalPackage,
+    *,
+    delete: bool | None = True,
+    scheme: str = "branch",
+    match_regex: str = "feature-",
+) -> None:
+    argv = common_argv("main_ephemeral.py", package, delete)
+    argv += ["--scheme", scheme, "--repo", "repo", "--match-regex", match_regex]
+    monkeypatch.setattr(sys, "argv", argv)
+    await main_ephemeral._main()
 
 
 def signature_tag(digest: str) -> str:
@@ -92,25 +110,73 @@ async def test_untagged_leaves_signatures_alone_by_default(
     package.closure(signature)
 
 
-async def test_ephemeral_then_untagged_removes_a_deleted_branch(
+async def test_nothing_is_deleted_without_asking(
+    package: LocalPackage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package.push("latest", "one")
+    package.push("latest", "two")  # Something for the untagged cleaner to find
+    package.push("feature-gone", "gone")  # And for the ephemeral one
+    package.branches = ["main"]
+
+    for delete in (False, None):
+        await clean_untagged(monkeypatch, package, delete=delete)
+        await clean_ephemeral(monkeypatch, package, delete=delete)
+
+    assert package.deleted == []
+
+
+async def test_ephemeral_then_untagged_removes_deleted_branches(
     package: LocalPackage,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     latest = package.push("latest", "latest")
     live = package.push("feature-live", "live")
     gone = package.push("feature-gone", "gone")
-    gone_image = package.closure(gone)
-    package.branches = ["main", "feature-live"]
+    old = package.push("feature-old", "old")
+    stale_images = package.closure(gone) | package.closure(old)
+    # A branch starting with a removed branch's name doesn't keep its image
+    package.branches = ["main", "feature-live", "feature-gone-2"]
 
-    argv = common_argv("main_ephemeral.py", package, delete=True)
-    argv += ["--scheme", "branch", "--repo", "repo", "--match-regex", "feature-"]
-    monkeypatch.setattr(sys, "argv", argv)
-    await main_ephemeral._main()
+    await clean_ephemeral(monkeypatch, package)
 
-    assert package.deleted == [gone]
+    assert sorted(package.deleted) == sorted([gone, old])
 
     await clean_untagged(monkeypatch, package)
 
-    assert set(package.deleted) == gone_image
+    assert set(package.deleted) == stale_images
     for digest in (latest, live):
         package.closure(digest)
+
+
+async def test_ephemeral_removes_closed_pull_requests(
+    package: LocalPackage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package.push("latest", "latest")
+    package.push("pr-1", "open")
+    closed = [package.push("pr-2", "closed"), package.push("pr-3", "also closed")]
+    package.pull_requests = {1: "open", 2: "closed", 3: "closed"}
+
+    await clean_ephemeral(monkeypatch, package, scheme="pull_request", match_regex=r"pr-(\d+)")
+
+    assert sorted(package.deleted) == sorted(closed)
+    assert sorted(package.tags()) == ["latest", "pr-1"]
+
+
+@pytest.mark.parametrize("cleaner", [clean_untagged, clean_ephemeral])
+async def test_an_image_which_no_longer_pulls_fails_the_run(
+    package: LocalPackage,
+    monkeypatch: pytest.MonkeyPatch,
+    cleaner,
+) -> None:
+    package.push("latest", "one")
+    kept = package.push("latest", "two")
+    package.push("feature-gone", "gone")
+    package.branches = ["main"]
+    package.break_image(kept)
+
+    with pytest.raises(ImageVerificationError):
+        await cleaner(monkeypatch, package)
+
+    assert package.deleted

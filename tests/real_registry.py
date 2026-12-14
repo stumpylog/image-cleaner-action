@@ -25,10 +25,18 @@ COSIGN_IMAGE = f"ghcr.io/sigstore/cosign/cosign:v3.1.5@{COSIGN_DIGEST}"
 # Keep everything off the public transparency log
 OFFLINE_SIGNING = ["--use-signing-config=false", "--tlog-upload=false", "--yes"]
 OWNER = "owner"
+# Long enough to pull the images on a slow connection, short enough to notice a hang
+TIMEOUT_SECONDS = 300
 
 
 def run(*command: str | Path) -> str:
-    result = subprocess.run([str(x) for x in command], capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        [str(x) for x in command],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=TIMEOUT_SECONDS,
+    )
     if result.returncode != 0:
         msg = f"{' '.join(str(x) for x in command)} failed:\n{result.stdout}\n{result.stderr}"
         raise RuntimeError(msg)
@@ -80,6 +88,9 @@ def docker(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Docker]:
                 break
             except httpx.TransportError:
                 time.sleep(0.1)
+        else:
+            msg = f"The registry at {address} never started"
+            raise RuntimeError(msg)
         run(
             "docker",
             "buildx",
@@ -97,7 +108,7 @@ def docker(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Docker]:
         finally:
             run("docker", "buildx", "rm", builder)
     finally:
-        run("docker", "rm", "--force", container)
+        run("docker", "rm", "--force", "--volumes", container)
 
 
 class LocalPackage:
@@ -112,6 +123,8 @@ class LocalPackage:
         self.seen: list[str] = []
         self.deleted: list[str] = []
         self.branches: list[str] = []
+        # Pull request number to its state
+        self.pull_requests: dict[int, str] = {}
 
     def _request(self, method: str, path: str) -> httpx.Response:
         url = f"http://{self.docker.address}/v2/{self.repository}/{path}"
@@ -184,6 +197,11 @@ class LocalPackage:
         )
         self._record()
 
+    def break_image(self, digest: str) -> None:
+        """Removes one of the manifests the image lists, so it no longer pulls"""
+        child = min(self.closure(digest) - {digest})
+        self._request("DELETE", f"manifests/{child}").raise_for_status()
+
     def verify(self, digest: str) -> None:
         self.docker.cosign(
             "verify",
@@ -203,11 +221,14 @@ class LocalPackage:
 
     def github(self, request: httpx.Request) -> httpx.Response:
         """Stands in for api.github.com"""
+        assert request.url.host == "api.github.com", request.url
         path = request.url.path
         if path == "/rate_limit":
             return httpx.Response(200, json={"rate": {"limit": 5000, "remaining": 5000, "reset": 0}})
         if path.endswith("/branches"):
             return httpx.Response(200, json=[{"name": name} for name in self.branches])
+        if "/pulls/" in path:
+            return httpx.Response(200, json={"state": self.pull_requests[int(path.rsplit("/", 1)[1])]})
         if request.method == "DELETE":
             digest = self.seen[int(path.rsplit("/", 1)[1])]
             self._request("DELETE", f"manifests/{digest}").raise_for_status()

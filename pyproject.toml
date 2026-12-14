@@ -86,6 +86,8 @@ run.source_pkgs = [ "github", "main_ephemeral", "main_untagged", "regtools", "te
 run.omit = [
   "src/version/__init__.py",
   "tests/conftest.py",
+  "tests/real_registry.py",
+  "tests/test_real_registry.py",
   "tests/utils.py",
 ]
 run.branch = true
