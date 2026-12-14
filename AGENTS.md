@@ -20,6 +20,9 @@ uv sync --dev
 # Run all tests
 uv run pytest
 
+# Run the tests against a real registry (needs Docker)
+uv run pytest -m registry
+
 # Run a single test file
 uv run pytest tests/test_packages.py
 
@@ -69,6 +72,8 @@ Both actions map GitHub Action inputs → CLI args → config dataclasses. The `
 ### Testing
 
 Tests live in `tests/` and use `pytest-asyncio`, `pytest-httpx` (for mocking HTTP), and `pytest-mock`. Fixtures for API clients are in `conftest.py`.
+
+`tests/test_real_registry.py` runs the cleaners against a local `registry:2`, with images from `buildx` and signatures from `cosign`; only the GitHub API is faked (`tests/real_registry.py`). These are marked `registry` and left out of a plain `uv run pytest`.
 
 ## Tooling
 

@@ -52,6 +52,29 @@ jobs:
         run: |
           uv run python main_ephemeral.py --help
           uv run python main_untagged.py --help
+  registry-tests:
+    name: registry tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: setup-python
+        with:
+          python-version: '3.13'
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.x"
+          python-version: ${{ steps.setup-python.outputs.python-version }}
+      - name: Run tests against a real registry
+        run: |
+          uv sync --dev
+          uv run pytest -m registry
   create-release:
     name: Release
     runs-on: ubuntu-latest
@@ -61,6 +84,7 @@ jobs:
     needs:
       - lint
       - tests
+      - registry-tests
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Get latest release info
